@@ -142,6 +142,10 @@ int main(void)
      * memory-before-DART order for each.
      */
     use(&soc_t6031, "asahi,t6031-dcpext", "asahi,t6031-dispext");
+    world(NULL, NULL, 4, -1);
+    assert(ncalls == 0);
+    world("0", "0", 4, -1);
+    assert(ncalls == 0);
     world(NULL, "1", 4, -1);
     assert(dcpext6 == &dcpext6_socs[1] && dcpext6->insts == dcpext6_insts_t6031);
     assert(dcpext6->ninsts == 4);
@@ -158,8 +162,8 @@ int main(void)
     assert(ncalls == 4);
     for (int i = 0; i < 4; i++) assert(calls[i] == i);
     assert(has("dcpext0", "display-ready") && has("dcpext1", "display-ready"));
-    /* A refused later processor keeps its own DART and leaves the others' in place. */
-    for (int reject = 1; reject < 4; reject++) {
+    /* Any refused processor (0..3) keeps its own DART off and leaves the other 3 intact. */
+    for (int reject = 0; reject < 4; reject++) {
         world(NULL, "1", 4, reject);
         assert(ncalls == 8);
         for (int i = 0; i < 8; i++) assert(calls[i] == i);
