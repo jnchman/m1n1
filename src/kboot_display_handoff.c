@@ -2798,7 +2798,8 @@ static __attribute__((noinline)) void dcp6_handoff(void *dt)
  * handoff is its own transaction, so a refused dcpext1 leaves dcpext0's in place.
  *
  * T6031 (M3 Max) has four, dcpext0..3, handed off the same way with the same markers, armed by
- * asahi,t6031-dcpext and asahi,t6031-dispext (see dcpext6_socs[]).
+ * aurora,t6031-dcpext and aurora,t6031-dispext, or by asahi,t6031-dcpext and asahi,t6031-dispext
+ * when the aurora flag is absent (see dcpext6_socs[]).
  */
 #define DCPEXT6_MARKER  "apple,t6030-dcpext-memory-ready"
 #define DCPEXT6_SEGS    4
@@ -2910,6 +2911,8 @@ static const struct dcpext6_inst dcpext6_insts_t6031[] = {
 struct dcpext6_soc {
     u32 chip;
     const char *mem_flag, *disp_flag; /* /chosen flags arming the handoffs */
+    /* Set: these flags, when present, are read instead of mem_flag and disp_flag */
+    const char *mem_flag_aurora, *disp_flag_aurora;
     u64 pmgr;                         /* PMGR base of the processors' power states */
     const char *pwrstate_compat;
     const char *dart_compat; /* the display DART's first compatible, before apple,t8110-dart */
@@ -2934,6 +2937,8 @@ static const struct dcpext6_soc dcpext6_socs[] = {
         .chip = T6031,
         .mem_flag = "asahi,t6031-dcpext",
         .disp_flag = "asahi,t6031-dispext",
+        .mem_flag_aurora = "aurora,t6031-dcpext",
+        .disp_flag_aurora = "aurora,t6031-dispext",
         .pmgr = 0x292800000UL,
         .pwrstate_compat = "apple,t6031-pmgr-pwrstate",
         .dart_compat = "apple,t6031-dart",
@@ -2952,6 +2957,8 @@ static int dcpext6_publish(void *dt, const struct dcpext6_inst *inst)
     const u32 flags[DCPEXT6_SEGS] = {SEG_FLAGS_TEXT, SEG_FLAGS_DATA, SEG_FLAGS_OSLOG,
                                      SEG_FLAGS_HEAP};
     char path[96];
+    if (!dcpext6)
+        return -1;
     int node = dcp6_alias_path(dt, alias, path, sizeof(path));
     if (node < 0 || dcp6_status_disabled(dt, node, alias) || dcp6_cells_2_2(dt, node, alias))
         return -1;
@@ -3091,6 +3098,8 @@ static void dcpext6_handoff(void *dt, const struct dcpext6_inst *inst)
 struct dispext6_tables {
     u64 lo[2], hi[2];
     u32 tcr[2], ttbr[2];
+    u32 ps;          /* the power state register as read, for the refusal log */
+    const char *why; /* the check that refused the handoff */
 };
 
 /* Read only, including on refusal. Never restart or lock the display DART. */
@@ -3098,25 +3107,32 @@ static int dispext6_check_inner(const struct dcpext6_inst *inst, struct dispext6
 {
     const u32 sid[2] = {0, 4};
     /* Do not access the external display aperture unless its power state is on. */
-    if ((read32(dcpext6->pmgr + inst->ps_reg) & 0xf0) != 0xf0)
+    t->why = "power state not active";
+    t->ps = read32(dcpext6->pmgr + inst->ps_reg);
+    if ((t->ps & 0xf0) != 0xf0)
         return -1;
+    t->why = "TTBR/TCR not locked";
     if (!(read32(inst->disp_dart + DART_T8110_PROTECT) & DART_T8110_PROTECT_TTBR_TCR))
         return -1;
     for (int i = 0; i < 2; i++) {
         t->tcr[i] = read32(inst->disp_dart + DART_T8110_TCR(sid[i]));
         t->ttbr[i] = read32(inst->disp_dart + DART_T8110_TTBR(sid[i]));
+        t->why = i ? "SID4 not translating" : "SID0 not translating";
         if (!(t->tcr[i] & DART_T8110_TCR_TRANSLATE) ||
             (t->tcr[i] & (DART_T8110_TCR_BYPASS_DART | DART_T8110_TCR_FOUR_LEVEL)) ||
             !(t->ttbr[i] & DART_T8110_TTBR_VALID))
             return -1;
         u64 root = (u64)FIELD_GET(DART_T8110_TTBR_ADDR, t->ttbr[i]) << DART_T8110_TTBR_SHIFT;
+        t->why = i ? "SID4 table outside pt-region-4" : "SID0 table outside pt-region-0";
         if (root < t->lo[i] || root + DART_PAGE > t->hi[i])
             return -1;
         /* Refuse even invalid-but-nonzero entries: ownership must be unambiguous. */
+        t->why = i ? "SID4 table not empty" : "SID0 table not empty";
         for (u32 n = 0; n < DART_ENTRIES; n++)
             if (read64(root + 8 * n))
                 return -1;
     }
+    t->why = NULL;
     return 0;
 }
 
@@ -3131,7 +3147,8 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
     int a = adt_path_offset(adt, adt_path);
     int ext = fdt_path_offset(dt, ext_path), len;
     const fdt32_t *ready = ext < 0 ? NULL : fdt_getprop(dt, ext, DCPEXT6_MARKER, &len);
-    if (chip_id != dcpext6->chip || os_firmware.version != V14_7 || a < 0 || ext < 0 || !ready ||
+    if (!dcpext6 || chip_id != dcpext6->chip || os_firmware.version != V14_7 || a < 0 || ext < 0 ||
+        !ready ||
         len != 4 || fdt32_ld(ready) != 1 || dcp6_status_disabled(dt, ext, inst->alias) ||
         fdt_path_offset(dt, inst->dart_path) != -FDT_ERR_NOTFOUND ||
         fdt_path_offset(dt, inst->scanout_path) != -FDT_ERR_NOTFOUND)
@@ -3189,10 +3206,16 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
     if (!prop || len != 8 || fdt32_ld(prop) != inst->ps_reg || fdt32_ld(prop + 1) != 4)
         return -1;
 
+    t.ps = 0;
+    t.why = "not read";
     int guard = dcp6_guard_begin();
     int ret = dispext6_check_inner(inst, &t);
-    if (dcp6_guard_end(guard) || ret)
+    int fault = dcp6_guard_end(guard);
+    if (fault || ret) {
+        dlog("%sdisplay DART check refused: %s; power state %s @0x%lx = 0x%x\n", inst->log,
+             fault ? "read faulted" : t.why, inst->ps_label, dcpext6->pmgr + inst->ps_reg, t.ps);
         return -1;
+    }
 
     fdt32_t mr[2], state[6];
     for (int i = 0; i < 2; i++) {
@@ -3206,13 +3229,16 @@ static int dispext6_publish(void *dt, const struct dcpext6_inst *inst)
         state[3 * i + 1] = cpu_to_fdt32(t.tcr[i]);
         state[3 * i + 2] = cpu_to_fdt32(t.ttbr[i]);
     }
+    char compat[48];
+    static const char t8110[] = "apple,t8110-dart";
+    size_t compat_len = strlen(dcpext6->dart_compat) + 1;
+    if (compat_len + sizeof(t8110) > sizeof(compat))
+        return -1;
+    memcpy(compat, dcpext6->dart_compat, compat_len);
+    memcpy(compat + compat_len, t8110, sizeof(t8110));
+    compat_len += sizeof(t8110);
     int soc = fdt_path_offset(dt, "/soc");
     int dart = fdt_add_subnode(dt, soc, inst->dart_name);
-    char compat[48];
-    size_t compat_len = strlen(dcpext6->dart_compat) + 1;
-    memcpy(compat, dcpext6->dart_compat, compat_len);
-    memcpy(compat + compat_len, "apple,t8110-dart", sizeof("apple,t8110-dart"));
-    compat_len += sizeof("apple,t8110-dart");
     const char names[] = "sid0-page-tables\0sid4-page-tables";
     fdt64_t reg[] = {cpu_to_fdt64(inst->disp_dart), cpu_to_fdt64(0x4000)};
     fdt64_t range[] = {cpu_to_fdt64(vm_base), cpu_to_fdt64(vm_size)};
@@ -3273,6 +3299,15 @@ static bool dcpext6_flag(void *dt, const char *name)
     return opt && len == 2 && !memcmp(opt, "1", 2);
 }
 
+/* @aurora's value when the boot config sets it (it may be absent: NULL), else @fallback's */
+static bool dcpext6_soc_flag(void *dt, const char *aurora, const char *fallback)
+{
+    int chosen = fdt_path_offset(dt, "/chosen");
+    if (aurora && chosen >= 0 && fdt_getprop(dt, chosen, aurora, NULL))
+        return dcpext6_flag(dt, aurora);
+    return dcpext6_flag(dt, fallback);
+}
+
 /* An optional processor is handed off only if both the ADT and the device tree have it */
 static bool dcpext6_present(void *dt, const struct dcpext6_inst *inst)
 {
@@ -3294,11 +3329,11 @@ static void dcpext6_handoffs(void *dt)
     for (size_t i = 0; i < ARRAY_SIZE(dcpext6_socs) && !dcpext6; i++)
         if (dcpext6_socs[i].chip == dcp6.soc->chip)
             dcpext6 = &dcpext6_socs[i];
-    if (!dcpext6)
+    if (!dcpext6 || chip_id != dcpext6->chip)
         return;
 
-    bool disp = dcpext6_flag(dt, dcpext6->disp_flag);
-    bool mem = disp || dcpext6_flag(dt, dcpext6->mem_flag);
+    bool disp = dcpext6_soc_flag(dt, dcpext6->disp_flag_aurora, dcpext6->disp_flag);
+    bool mem = disp || dcpext6_soc_flag(dt, dcpext6->mem_flag_aurora, dcpext6->mem_flag);
 
     if (!mem && !disp)
         return;

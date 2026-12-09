@@ -37,6 +37,7 @@ static struct { const struct dcp_soc *soc; } dcp6;
 static const struct dcp_soc soc_t6030 = {T6030}, soc_t6031 = {T6031}, soc_t8122 = {T8122};
 ''' + tables + r'''
 static const struct dcpext6_soc *dcpext6;
+static unsigned int chip_id;
 static const char *mem_name = "asahi,t6030-dcpext", *disp_name = "asahi,t6030-dispext";
 static unsigned char blob[8192];
 static void *dt = blob;
@@ -73,6 +74,7 @@ static void dispext6_handoff(void *tree, const struct dcpext6_inst *inst)
         assert(!fdt_setprop_u32(tree, node, "display-ready", 1));
 }
 ''' + function("static bool dcpext6_flag(") +
+        function("static bool dcpext6_soc_flag(") +
         function("static void dcpext6_handoffs(") + r'''
 static const char *const names[MAX_INSTS] = {"dcpext0", "dcpext1", "dcpext2", "dcpext3"};
 
@@ -107,6 +109,7 @@ static bool has(const char *alias, const char *property)
 static void use(const struct dcp_soc *soc, const char *memory, const char *display)
 {
     dcp6.soc = soc;
+    chip_id = soc->chip;
     mem_name = memory;
     disp_name = display;
 }
@@ -172,6 +175,42 @@ int main(void)
             assert(has(names[i], "display-ready") == (i != reject));
         }
     }
+
+    /* T6031 also takes the aurora flags, which win over the asahi ones when present. */
+    use(&soc_t6031, "aurora,t6031-dcpext", "aurora,t6031-dispext");
+    world(NULL, "1", 4, -1);
+    assert(ncalls == 8);
+    for (int i = 0; i < 4; i++) assert(has(names[i], "display-ready"));
+    world("1", NULL, 4, -1);
+    assert(ncalls == 4);
+    for (int i = 0; i < 4; i++) assert(calls[i] == 2 * i);
+    world("0", "0", 4, -1);
+    assert(ncalls == 0);
+    /* aurora,t6031-dispext=0 overrides asahi,t6031-dispext=1 */
+    world(NULL, "0", 4, -1);
+    {
+        int chosen = fdt_path_offset(dt, "/chosen");
+        assert(!fdt_setprop_string(dt, chosen, "asahi,t6031-dispext", "1"));
+        ncalls = 0;
+        dcpext6_handoffs(dt);
+        assert(ncalls == 0);
+        /* and aurora,t6031-dispext=1 arms it without the asahi line */
+        assert(!fdt_delprop(dt, chosen, "asahi,t6031-dispext"));
+        assert(!fdt_setprop_string(dt, chosen, "aurora,t6031-dispext", "1"));
+        ncalls = 0;
+        dcpext6_handoffs(dt);
+        assert(ncalls == 8);
+    }
+    /* T6030 has no aurora flags: they arm nothing there. */
+    use(&soc_t6030, "aurora,t6031-dcpext", "aurora,t6031-dispext");
+    world("1", "1", 2, -1);
+    assert(ncalls == 0);
+
+    /* A chip_id that is not dcp6.soc's hands nothing off. */
+    use(&soc_t6031, "asahi,t6031-dcpext", "asahi,t6031-dispext");
+    chip_id = T6030;
+    world("1", "1", 4, -1);
+    assert(ncalls == 0);
 
     /* Each SoC ignores the other's flags. */
     use(&soc_t6031, "asahi,t6030-dcpext", "asahi,t6030-dispext");
